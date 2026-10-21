@@ -232,15 +232,11 @@ import java.util.List;
               LAST_SAMPLE_DURATION_BEHAVIOR);
       if (moov.remaining() == 0) return -1; // NEVER append an empty moov
 
-      long moovPos = writeChannel.size();
-      int moovSize = moov.remaining();
-      writeChannel.position(moovPos);
-      writeChannel.write(moov);
-
-      // Verify the placeholder we are about to overwrite really is the 'free' box
-      // (init segment: [ftyp][free][moov]...), OR the damaged-layout equivalent
-      // ([ftyp][mdat-header][zeros][moov]...). Patching anything else would corrupt
-      // the file, so only proceed when one of these matches.
+      // ── Validate BEFORE mutating anything ──────────────────────────────────
+      // This used to run after write(moov), so every rejected attempt still
+      // appended a complete moov. A file that cannot be converted must be left
+      // byte-identical, otherwise the self-healing retry loop grows it forever
+      // (issue #357: ~0.3 MB appended per attempt).
       int ftypSize = readIntBE(info.initSegment, 0);
       if (ftypSize + 8 > info.initSegment.length) return -1;
       int placeholderType = readIntBE(info.initSegment, ftypSize + 4);
@@ -248,7 +244,27 @@ import java.util.List;
       boolean damagedFree = placeholderType == 0x6D646174 // 'mdat' from old buggy build
           && ftypSize + 16 <= info.initSegment.length
           && readIntBE(info.initSegment, ftypSize + 12) == 0;
-      if (!validFree && !damagedFree) return -1;
+      if (!validFree && !damagedFree) {
+        android.util.Log.w(TAG, "Bail (file untouched): placeholder type=0x"
+            + Integer.toHexString(placeholderType) + " is neither 'free' nor damaged 'mdat'"
+            + " | size=" + readChannel.size() + " moofs=" + info.moofPositions.size());
+        return -1;
+      }
+
+      // Second-pass safety net: a moov whose box ends exactly at EOF means
+      // finalization already ran, even when the forward walk above stopped early
+      // on a truncated fragment and therefore never saw it.
+      if (hasMoovEndingAtEof(readChannel)) {
+        android.util.Log.i(TAG, "Bail: moov already ends at EOF — already finalized"
+            + " | size=" + readChannel.size() + " moofs=" + info.moofPositions.size());
+        return 0;
+      }
+
+      long moovPos = writeChannel.size();
+      int moovSize = moov.remaining();
+      writeChannel.position(moovPos);
+      writeChannel.write(moov);
+
       long freePos = ftypSize; // init segment starts at file offset 0
       long mdatSize = moovPos - freePos;
       if (mdatSize <= Integer.MAX_VALUE) {
@@ -302,6 +318,60 @@ import java.util.List;
     }
   }
 
+  /**
+   * True when a {@code moov} box ends exactly at EOF.
+   *
+   * <p>Cheap tail probe (max 1 MB) used as a second, walk-independent guard against
+   * appending a second moov. The forward walk can stop early on a truncated fragment,
+   * which previously made an already-finalized file look convertible again — the
+   * repair loop then appended another moov on every scan (issue #357).
+   */
+  private static boolean hasMoovEndingAtEof(FileChannel ch) {
+    try {
+      long size = ch.size();
+      if (size < 16) return false;
+      int window = (int) Math.min(1L << 20, size);
+      byte[] tail = readBytes(ch, size - window, window);
+      for (int i = 4; i + 4 <= tail.length; i++) {
+        if (readIntBE(tail, i) != 0x6D6F6F76) continue; // 'moov'
+        int boxSize = readIntBE(tail, i - 4);
+        if (boxSize < 8) continue;
+        long boxStart = size - window + (i - 4);
+        if (boxStart < 0 || boxStart + boxSize != size) continue;
+        // Only a structurally valid moov counts. A bare "moov" byte sequence in media
+        // payload is not evidence: require the box to tile exactly and contain mvhd.
+        // Anything ambiguous returns false, i.e. the file is still repaired — the
+        // probe may never cause a repairable file to be skipped.
+        if (isValidMoovAt(ch, boxStart, boxSize)) return true;
+      }
+    } catch (Exception ignored) {
+      // A failed probe must never block a legitimate repair.
+    }
+    return false;
+  }
+
+  /**
+   * Structural proof that a box at {@code start} really is a moov: correct type, exact
+   * size, every child box tiling the parent exactly, and at least one {@code mvhd}.
+   * Returns {@code false} for anything ambiguous or larger than 4 MB, so callers fall
+   * back to repairing.
+   */
+  private static boolean isValidMoovAt(FileChannel ch, long start, int boxSize) throws Exception {
+    if (boxSize < 16 || boxSize > 4 * 1024 * 1024) return false;
+    byte[] box = readBytes(ch, start, boxSize);
+    if (readIntBE(box, 4) != 0x6D6F6F76) return false; // 'moov'
+    int pos = 8;
+    boolean sawMvhd = false;
+    while (pos + 8 <= boxSize) {
+      int childSize = readIntBE(box, pos);
+      int childType = readIntBE(box, pos + 4);
+      if (childSize < 8 || pos + childSize > boxSize) return false;
+      if (childType == 0x6D766864) sawMvhd = true; // 'mvhd'
+      pos += childSize;
+    }
+    return sawMvhd && pos == boxSize;
+  }
+
   private static FileInfo walkTopLevelBoxes(FileChannel ch) throws Exception {
     FileInfo info = new FileInfo();
     long fileSize = ch.size();
@@ -342,7 +412,11 @@ import java.util.List;
         // The moov box starts at ftypSize + 16 in BOTH layouts — its size at
         // probe offset 8, its type 'moov' at probe offset 12. (Probing offset
         // 8 for the TYPE was the old bug that returned "no-moofs".)
-        byte[] probe = readBytes(ch, ftypSize + 8, Math.min(20, (int) (fileSize - ftypSize - 8)));
+        // Cast AFTER the min: for files > 2 GB the difference overflows an int and
+        // becomes a negative capacity, which threw IllegalArgumentException and made
+        // every large recording unrecoverable (found on a 6.8 GB file, issue #357).
+        long probeAvailable = fileSize - ftypSize - 8;
+        byte[] probe = readBytes(ch, ftypSize + 8, (int) Math.min(20L, probeAvailable));
         if (probe.length >= 16
             && readIntBE(probe, 12) == 0x6D6F6F76 // 'moov'
             && readIntBE(probe, 8) >= 8
@@ -354,7 +428,10 @@ import java.util.List;
       pos += realSize;
     }
     if (firstMoof > 0) {
-      info.initSegment = readBytes(ch, 0, (int) firstMoof);
+      // Cap at 1 MB: the init segment (ftyp + free + moov) always lives at the start
+      // and is small. For a moof beyond 2 GB the old (int) cast overflowed into a
+      // negative capacity and threw; reading the whole prefix would also OOM.
+      info.initSegment = readBytes(ch, 0, (int) Math.min(firstMoof, 1L << 20));
     }
     return info;
   }
